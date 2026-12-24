@@ -48,10 +48,11 @@ namespace Pinetime {
         static bool IsAvailable(Pinetime::Controllers::FS& filesystem);
 
       private:
-        enum class CornerKind : uint8_t { None, Alarm, Event };
+        enum class CornerKind : uint8_t { None, Alarm, Event, Text };
 
         // What the next-event corner shows; a change repaints it. The
-        // source and generation catch a new icon at an unchanged minute.
+        // source and generation catch a new icon at an unchanged minute,
+        // and a new text.
         // Value-initialized, it reads None.
         struct CornerContent {
           CornerKind kind;
@@ -62,7 +63,7 @@ namespace Pinetime {
           bool operator==(const CornerContent&) const = default;
         };
 
-        CornerContent NextCornerContent(const std::optional<Controllers::HubService::Event>& event, uint32_t nowUtcSeconds) const;
+        CornerContent TimedCornerContent(const std::optional<Controllers::HubService::Event>& event, uint32_t nowUtcSeconds) const;
         void PaintCorner(const CornerContent& content, const std::optional<Controllers::HubService::Event>& event);
         void ShowEventIcon(const Controllers::HubService::Event& event);
         uint16_t LocalMinutesOfDay(uint32_t utcSeconds) const;

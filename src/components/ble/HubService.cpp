@@ -34,6 +34,24 @@ namespace {
   bool IsValidIconSize(uint8_t size) {
     return size >= 1 && size <= HubService::maximumIconSize;
   }
+
+  // Printable ASCII and two-byte UTF-8 sequences only. The character limit
+  // also bounds the size to maximumTextSize.
+  bool IsValidText(const uint8_t* text, uint8_t size) {
+    uint8_t characterCount = 0;
+    uint8_t index = 0;
+    while (index < size) {
+      if (text[index] >= 0x20 && text[index] <= 0x7E) {
+        index += 1;
+      } else if (text[index] >= 0xC2 && text[index] <= 0xDF && index + 1 < size && (text[index + 1] & 0xC0) == 0x80) {
+        index += 2;
+      } else {
+        return false;
+      }
+      characterCount++;
+    }
+    return characterCount >= 1 && characterCount <= HubService::maximumTextCharacters;
+  }
 }
 
 int HubCallback(uint16_t /*connHandle*/, uint16_t /*attrHandle*/, struct ble_gatt_access_ctxt* ctxt, void* arg) {
@@ -70,21 +88,27 @@ int HubService::OnWrite(struct ble_gatt_access_ctxt* ctxt) {
   // it reject the reserved value 0.
   const uint8_t sourceId = frame[2];
   const bool isClearAll = static_cast<Opcode>(frame[1]) == Opcode::ClearAll;
+  const bool isSetText = static_cast<Opcode>(frame[1]) == Opcode::SetText;
   if (sourceId == 0 && !isClearAll) {
     return 0;
   }
 
   switch (static_cast<Opcode>(frame[1])) {
-    case Opcode::Set: {
+    case Opcode::SetTime:
+    case Opcode::SetText: {
       if (length < setHeaderSize) {
         return 0;
       }
       const uint8_t width = frame[8];
       const uint8_t height = frame[9];
-      if (!IsValidIconSize(width) || !IsValidIconSize(height) || length != setHeaderSize + BitmapSize(width, height)) {
+      const uint8_t textSize = isSetText ? frame[3] : 0;
+      if (!IsValidIconSize(width) || !IsValidIconSize(height) || length != setHeaderSize + BitmapSize(width, height) + textSize) {
         return 0;
       }
-      Set(frame, width, height);
+      if (isSetText && !IsValidText(&frame[length - textSize], textSize)) {
+        return 0;
+      }
+      Set(frame, width, height, textSize);
       break;
     }
     case Opcode::ClearSource:
@@ -105,7 +129,7 @@ int HubService::OnWrite(struct ble_gatt_access_ctxt* ctxt) {
 
 // Called with a fully validated frame. The critical section keeps the
 // display task from copying a half-written slot.
-void HubService::Set(const uint8_t* frame, uint8_t width, uint8_t height) {
+void HubService::Set(const uint8_t* frame, uint8_t width, uint8_t height, uint8_t textSize) {
   const uint8_t sourceId = frame[2];
   const uint32_t nowUtcSeconds = NowUtcSeconds();
   taskENTER_CRITICAL();
@@ -116,6 +140,8 @@ void HubService::Set(const uint8_t* frame, uint8_t width, uint8_t height) {
   slot.height = height;
   slot.valid = true;
   std::memcpy(slot.bitmap.data(), &frame[setHeaderSize], BitmapSize(width, height));
+  std::memcpy(slot.text.data(), &frame[setHeaderSize + BitmapSize(width, height)], textSize);
+  slot.text[textSize] = '\0';
   writeGeneration++;
   taskEXIT_CRITICAL();
 }
@@ -139,8 +165,7 @@ void HubService::ClearAll() {
 }
 
 // One slot per source. With all four taken by other sources, an expired
-// event is the cheapest loss; failing that, the farthest one, since the
-// corner shows only the soonest.
+// one is the cheapest loss; failing that, IsCheaperLoss decides.
 uint8_t HubService::SlotIndexForSet(uint8_t sourceId, uint32_t nowUtcSeconds) const {
   for (uint8_t index = 0; index < slotCount; index++) {
     if (slots[index].valid && slots[index].sourceId == sourceId) {
@@ -157,13 +182,22 @@ uint8_t HubService::SlotIndexForSet(uint8_t sourceId, uint32_t nowUtcSeconds) co
       return index;
     }
   }
-  uint8_t farthestIndex = 0;
+  uint8_t cheapestIndex = 0;
   for (uint8_t index = 1; index < slotCount; index++) {
-    if (slots[index].utcSeconds > slots[farthestIndex].utcSeconds) {
-      farthestIndex = index;
+    if (IsCheaperLoss(slots[index], slots[cheapestIndex])) {
+      cheapestIndex = index;
     }
   }
-  return farthestIndex;
+  return cheapestIndex;
+}
+
+// The reverse of the corner's order: it shows a timed event before any text,
+// the soonest of the events and the highest source id of the texts.
+bool HubService::IsCheaperLoss(const EventSlot& slot, const EventSlot& other) {
+  if (slot.IsText() != other.IsText()) {
+    return slot.IsText();
+  }
+  return slot.IsText() ? slot.sourceId < other.sourceId : slot.utcSeconds > other.utcSeconds;
 }
 
 std::optional<HubService::Event> HubService::Soonest(uint32_t nowUtcSeconds) const {
@@ -171,16 +205,37 @@ std::optional<HubService::Event> HubService::Soonest(uint32_t nowUtcSeconds) con
   taskENTER_CRITICAL();
   const EventSlot* soonestSlot = nullptr;
   for (const auto& slot : slots) {
-    if (slot.valid && slot.utcSeconds > nowUtcSeconds && (soonestSlot == nullptr || slot.utcSeconds < soonestSlot->utcSeconds)) {
+    if (slot.valid && !slot.IsText() && slot.utcSeconds > nowUtcSeconds &&
+        (soonestSlot == nullptr || slot.utcSeconds < soonestSlot->utcSeconds)) {
       soonestSlot = &slot;
     }
   }
   if (soonestSlot != nullptr) {
-    soonest =
-      Event {soonestSlot->utcSeconds, soonestSlot->sourceId, soonestSlot->width, soonestSlot->height, writeGeneration, soonestSlot->bitmap};
+    soonest = CopyOf(*soonestSlot);
   }
   taskEXIT_CRITICAL();
   return soonest;
+}
+
+std::optional<HubService::Event> HubService::TopText(uint32_t nowUtcSeconds) const {
+  std::optional<Event> topText;
+  taskENTER_CRITICAL();
+  const EventSlot* topSlot = nullptr;
+  for (const auto& slot : slots) {
+    if (slot.valid && slot.IsText() && slot.utcSeconds > nowUtcSeconds && (topSlot == nullptr || slot.sourceId > topSlot->sourceId)) {
+      topSlot = &slot;
+    }
+  }
+  if (topSlot != nullptr) {
+    topText = CopyOf(*topSlot);
+  }
+  taskEXIT_CRITICAL();
+  return topText;
+}
+
+// Called inside a critical section.
+HubService::Event HubService::CopyOf(const EventSlot& slot) const {
+  return {slot.utcSeconds, slot.sourceId, slot.width, slot.height, writeGeneration, slot.bitmap, slot.text};
 }
 
 uint32_t HubService::NowUtcSeconds() const {

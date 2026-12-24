@@ -34,9 +34,10 @@ namespace Pinetime {
   namespace Controllers {
     class DateTime;
 
-    // Upcoming events pushed by the Hub T phone app (first source: the 3D
-    // printer's finish time), shown in the G7710 face's next-event corner.
-    // Each event carries its own 1 bpp icon, so a new phone-side source
+    // Upcoming events and short texts pushed by the Hub T phone app (the 3D
+    // printer's finish time, the weather), shown in the G7710 face's
+    // next-event corner.
+    // Each one carries its own 1 bpp icon, so a new phone-side source
     // never needs a firmware build. RAM only: the phone re-sends its whole
     // desired state on every connect and poll.
     // Design: pinetime-hacks doc/DESIGN-hub.md.
@@ -45,12 +46,17 @@ namespace Pinetime {
       static constexpr uint8_t maximumIconSize = 24;
       // Rows are padded to whole bytes, as the frame and LV_IMG_CF_INDEXED_1BIT both store them.
       static constexpr uint8_t maximumBitmapSize = (maximumIconSize + 7) / 8 * maximumIconSize;
+      // What fits between the icon and the step count.
+      static constexpr uint8_t maximumTextCharacters = 7;
+      // In bytes: the watch's font holds nothing beyond two-byte UTF-8 sequences.
+      static constexpr uint8_t maximumTextSize = 2 * maximumTextCharacters;
 
       static constexpr uint16_t BitmapSize(uint8_t width, uint8_t height) {
         return static_cast<uint16_t>((width + 7) / 8 * height);
       }
 
       struct Event {
+        // For a text, when it stops showing.
         uint32_t utcSeconds;
         uint8_t sourceId;
         uint8_t width;
@@ -60,6 +66,8 @@ namespace Pinetime {
         // reads as changed.
         uint8_t generation;
         std::array<uint8_t, maximumBitmapSize> bitmap;
+        // NUL terminated, empty for a timed event.
+        std::array<char, maximumTextSize + 1> text;
       };
 
       explicit HubService(DateTime& dateTimeController);
@@ -67,20 +75,23 @@ namespace Pinetime {
       void Init();
       int OnWrite(struct ble_gatt_access_ctxt* ctxt);
 
-      // The valid event with the smallest timestamp strictly after
+      // The valid timed event with the smallest timestamp strictly after
       // nowUtcSeconds, copied out because the BLE task may overwrite a slot
       // at any time. Past events are skipped, not deleted: they expire by
       // themselves and the next set reuses their slot.
       std::optional<Event> Soonest(uint32_t nowUtcSeconds) const;
 
+      // The unexpired text with the highest source id, copied out likewise.
+      std::optional<Event> TopText(uint32_t nowUtcSeconds) const;
+
     private:
       static constexpr uint8_t frameVersion = 1;
       static constexpr uint8_t clearFrameSize = 4;
       static constexpr uint8_t setHeaderSize = 10;
-      static constexpr uint8_t maximumFrameSize = setHeaderSize + maximumBitmapSize;
+      static constexpr uint8_t maximumFrameSize = setHeaderSize + maximumBitmapSize + maximumTextSize;
       static constexpr uint8_t slotCount = 4;
 
-      enum class Opcode : uint8_t { Set = 1, ClearSource = 2, ClearAll = 3 };
+      enum class Opcode : uint8_t { SetTime = 1, ClearSource = 2, ClearAll = 3, SetText = 4 };
 
       // Every byte here is static RAM taken from the heap (pinetime-hacks
       // doc/log/2026-08-10.md), hence 4 slots and no per-slot generation.
@@ -91,12 +102,20 @@ namespace Pinetime {
         uint8_t height;
         bool valid;
         std::array<uint8_t, maximumBitmapSize> bitmap;
+        std::array<char, maximumTextSize + 1> text;
+
+        bool IsText() const {
+          return text[0] != '\0';
+        }
       };
 
-      void Set(const uint8_t* frame, uint8_t width, uint8_t height);
+      static bool IsCheaperLoss(const EventSlot& slot, const EventSlot& other);
+
+      void Set(const uint8_t* frame, uint8_t width, uint8_t height, uint8_t textSize);
       void ClearSource(uint8_t sourceId);
       void ClearAll();
       uint8_t SlotIndexForSet(uint8_t sourceId, uint32_t nowUtcSeconds) const;
+      Event CopyOf(const EventSlot& slot) const;
       uint32_t NowUtcSeconds() const;
 
       // Service 00060000-78fc-48fe-8e23-433b3a1942d0, id 0006 reserved for it

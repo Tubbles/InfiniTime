@@ -375,9 +375,10 @@ void WatchFaceCasioStyleG7710::Refresh() {
   }
 
   // Next-event corner: icon + HH:MM right of the heart-rate slot for the
-  // sooner of the watch's alarm and the soonest Hub event (pinetime-hacks
-  // doc/DESIGN-hub.md). The heart-rate value owns the spot while it is
-  // displayed; the corner yields to it.
+  // sooner of the watch's alarm and the soonest Hub event, or without
+  // either a Hub text and its icon (pinetime-hacks doc/DESIGN-hub.md). The
+  // heart-rate value owns the spot while it is displayed; the corner yields
+  // to it.
   const bool heartRateValueShown = heartbeatRunning.Get() && !lockedState.Get();
   std::optional<Controllers::HubService::Event> event;
   uint32_t nowUtcSeconds = 0;
@@ -385,7 +386,14 @@ void WatchFaceCasioStyleG7710::Refresh() {
     nowUtcSeconds = NowUtcSeconds();
     event = hubService->Soonest(nowUtcSeconds);
   }
-  cornerContent = heartRateValueShown ? CornerContent {} : NextCornerContent(event, nowUtcSeconds);
+  CornerContent nextContent = heartRateValueShown ? CornerContent {} : TimedCornerContent(event, nowUtcSeconds);
+  if (!heartRateValueShown && hubService != nullptr && nextContent.kind == CornerKind::None) {
+    event = hubService->TopText(nowUtcSeconds);
+    if (event.has_value()) {
+      nextContent = {CornerKind::Text, event->sourceId, 0, event->generation};
+    }
+  }
+  cornerContent = nextContent;
   if (cornerContent.IsUpdated()) {
     PaintCorner(cornerContent.Get(), event);
   }
@@ -401,7 +409,7 @@ void WatchFaceCasioStyleG7710::Refresh() {
 // Each candidate counts only within the window; the sooner wins, and on a
 // tie the alarm keeps the spot.
 WatchFaceCasioStyleG7710::CornerContent
-WatchFaceCasioStyleG7710::NextCornerContent(const std::optional<Controllers::HubService::Event>& event, uint32_t nowUtcSeconds) const {
+WatchFaceCasioStyleG7710::TimedCornerContent(const std::optional<Controllers::HubService::Event>& event, uint32_t nowUtcSeconds) const {
   CornerContent content {};
   uint32_t secondsToContent = 0;
   if (alarmController.IsEnabled()) {
@@ -424,7 +432,7 @@ WatchFaceCasioStyleG7710::NextCornerContent(const std::optional<Controllers::Hub
 
 void WatchFaceCasioStyleG7710::PaintCorner(const CornerContent& content, const std::optional<Controllers::HubService::Event>& event) {
   lv_obj_t* valueAnchor = alarmIcon;
-  if (content.kind == CornerKind::Event && event.has_value()) {
+  if ((content.kind == CornerKind::Event || content.kind == CornerKind::Text) && event.has_value()) {
     lv_label_set_text_static(alarmIcon, "");
     ShowEventIcon(*event);
     valueAnchor = eventIcon;
@@ -434,6 +442,9 @@ void WatchFaceCasioStyleG7710::PaintCorner(const CornerContent& content, const s
   }
   if (content.kind == CornerKind::None) {
     lv_label_set_text_static(alarmValue, "");
+  } else if (content.kind == CornerKind::Text && event.has_value()) {
+    // Not the static variant: the event is gone after this refresh.
+    lv_label_set_text(alarmValue, event->text.data());
   } else {
     lv_label_set_text_fmt(alarmValue, "%02d:%02d", content.minutesOfDay / 60, content.minutesOfDay % 60);
   }
